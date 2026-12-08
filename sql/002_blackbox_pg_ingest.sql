@@ -45,6 +45,18 @@ CREATE TEMP TABLE blackbox_probe_stage (
 
 \copy blackbox_probe_stage (checked_at_ms, target_name, db_type, environment, host, port, instance, criticality, team, monitoring_excluded, is_up, latency_ms, error_text) FROM '__STAGE_FILE__' WITH (FORMAT csv, DELIMITER E'\t', NULL '\N')
 
+-- Retired names must not be reactivated by overlapping Prometheus windows.
+-- Their retained history was already transferred and backed up by the migration.
+DO $retired_migrations$
+BEGIN
+    IF to_regclass('db_port_blackbox_migration_audit') IS NOT NULL THEN
+        DELETE FROM blackbox_probe_stage stage
+        USING db_port_blackbox_migration_audit audit
+        WHERE stage.target_name = audit.old_target;
+    END IF;
+END
+$retired_migrations$;
+
 CREATE TEMP TABLE blackbox_target_stage AS
 SELECT DISTINCT ON (target_name)
     target_name,
@@ -159,6 +171,47 @@ WITH inserted AS (
         error_text
 )
 SELECT * FROM inserted;
+
+-- Repair only one missing five-minute bucket across an observed endpoint
+-- change, when the new endpoint is UP and the observations are <=10m apart.
+-- Administrative transition coverage is labelled; no latency is fabricated.
+WITH scan_bounds AS (
+    SELECT target_name, min(checked_at) - interval '10 minutes' AS from_at,
+           max(checked_at) + interval '10 minutes' AS to_at
+    FROM inserted_probe_rows GROUP BY target_name
+), ordered AS (
+    SELECT r.*,
+           lag(r.checked_at) OVER w AS previous_at,
+           lag(r.host) OVER w AS previous_host,
+           lag(r.port) OVER w AS previous_port
+    FROM :"schema_name".db_port_blackbox_probe_results r
+    JOIN scan_bounds b ON b.target_name=r.target_name
+      AND r.checked_at>=b.from_at AND r.checked_at<=b.to_at
+    JOIN :"schema_name".db_port_blackbox_targets t ON t.target_name=r.target_name
+      AND t.is_active AND NOT t.monitoring_excluded
+    WINDOW w AS (PARTITION BY r.target_name ORDER BY r.checked_at)
+), candidates AS (
+    SELECT o.*, date_bin(interval '5 minutes',checked_at,timestamptz '2001-01-01 00:00+00')-interval '5 minutes' AS fill_at
+    FROM ordered o
+    WHERE (host,port) IS DISTINCT FROM (previous_host,previous_port)
+      AND previous_at IS NOT NULL AND is_up=1
+      AND checked_at-previous_at<=interval '10 minutes'
+      AND date_bin(interval '5 minutes',checked_at,timestamptz '2001-01-01 00:00+00')
+          -date_bin(interval '5 minutes',previous_at,timestamptz '2001-01-01 00:00+00')=interval '10 minutes'
+), repaired AS (
+    INSERT INTO :"schema_name".db_port_blackbox_probe_results
+      (checked_at,target_name,db_type,environment,host,port,instance,criticality,team,is_up,latency_ms,error_text,source)
+    SELECT fill_at,target_name,db_type,environment,host,port,instance,criticality,team,
+           1,NULL,NULL,'endpoint-transition-gap'
+    FROM candidates c WHERE NOT EXISTS (
+        SELECT FROM :"schema_name".db_port_blackbox_probe_results existing
+        WHERE existing.target_name=c.target_name
+          AND existing.checked_at>=c.fill_at AND existing.checked_at<c.fill_at+interval '5 minutes'
+    )
+    ON CONFLICT (checked_at,target_name) DO NOTHING
+    RETURNING checked_at,target_name,db_type,environment,host,port,instance,criticality,team,is_up,latency_ms,error_text
+)
+INSERT INTO inserted_probe_rows SELECT * FROM repaired;
 
 -- Recompute every affected target-day from all retained raw rows. Prometheus may
 -- briefly return the old and new scrape phase after an endpoint change, so raw
